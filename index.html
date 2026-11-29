@@ -166,6 +166,13 @@ textarea { font: .82rem/1.45 var(--f-code); min-height: 260px; resize: vertical;
 .byte small { font: 600 .66rem var(--f-body); color: var(--muted); }
 .byte.mudou { background: var(--accent-fill); color: var(--accent-ink); }
 .byte.mudou small { color: var(--accent-ink); }
+.byte.instavel { opacity: .45; outline: 1px dashed var(--muted); }
+.vr-cel { white-space: nowrap; }
+button.vr-x { min-height: 0; padding: 0 5px; margin-left: 2px; font-size: .8rem; line-height: 1.4; border-color: transparent; color: var(--muted); }
+.vr-cand { display: grid; gap: 4px; }
+.vb-instrucao { font-size: 1.15rem; font-weight: 600; background: var(--accent-fill); color: var(--accent-ink); border-radius: 8px; padding: 12px 14px; }
+.vb-achou { font-weight: 600; color: var(--ok); }
+.vb-res { display: grid; gap: 2px; font-size: .85rem; }
 
 .req { border: 1px solid var(--line); border-radius: 8px; padding: 10px; display: grid; gap: 8px; }
 .req summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; list-style: none; }
@@ -622,6 +629,30 @@ a.btn { display: inline-flex; align-items: center; justify-content: center; text
         </div>
         <div class="linha"><button id="tp-enviar">Enviar</button><span class="muted small" id="tp-estado"></span></div>
         <div id="tp-saida" class="lista"></div>
+      </div>
+      <div class="secao">
+        <h2>Busca guiada da 4L</h2>
+        <p class="muted small">O app percorre a lista de centrais e pedidos sozinho e diz em que posição pôr o seletor. Pula a central que não existe e o pedido que não responde. Quando nada muda entre 4H e 4LLc, passa para o próximo item. Para quando achar um byte que muda na 4LLc e volta na 4H.</p>
+        <div id="vb-painel"></div>
+        <div id="vb-conf"></div>
+      </div>
+      <div class="secao">
+        <h2>Varredura: o que muda entre posições</h2>
+        <p class="muted small">Pede uma faixa de pedidos a uma central e guarda as respostas de cada posição (por exemplo, 2H, 4H, 4HLc, 4LLc). Depois mostra só os bytes que mudaram. Cada posição é lida duas vezes: o byte que muda entre as duas leituras oscila sozinho (temperatura, tensão) e fica de fora.</p>
+        <div class="grade">
+          <label class="campo"><span>Central (cabeçalho)</span><input id="vr-cab" value="7E1" maxlength="3" autocapitalize="characters" spellcheck="false"></label>
+          <label class="campo"><span>Pedido (início)</span><input id="vr-pre" value="21" maxlength="10" autocapitalize="characters" spellcheck="false"></label>
+          <label class="campo"><span>Fim: de (hex)</span><input id="vr-de" value="01" maxlength="2" autocapitalize="characters" spellcheck="false"></label>
+          <label class="campo"><span>Fim: até (hex)</span><input id="vr-ate" value="3F" maxlength="2" autocapitalize="characters" spellcheck="false"></label>
+          <label class="campo"><span>Nome da posição</span><input id="vr-nome" placeholder="2H" maxlength="12"></label>
+        </div>
+        <div class="linha"><button id="vr-ler">Ler esta posição</button><button id="vr-parar" class="ghost" hidden>Parar</button><span class="muted small" id="vr-estado"></span></div>
+        <div id="vr-resumo"></div>
+        <label class="check"><input type="checkbox" id="vr-so-mudou" checked> Só os bytes que mudaram</label>
+        <div class="rolagem"><table class="tabela" id="vr-tabela"></table></div>
+        <div class="linha"><button id="vr-baixar">Baixar CSV</button><button id="vr-compartilhar">Compartilhar</button><button id="vr-limpar" class="danger ghost">Recomeçar</button></div>
+        <div id="vr-conf"></div>
+        <p class="nota">Para achar a 4L: com o carro parado em N e o motor em marcha lenta, leia em 2H, 4H, 4HLc, 4LLc e de novo em 4H. Um byte que muda na 4LLc e volta na 4H é candidato. Com início 21, de 01 e até 3F, pede 21 01 a 21 3F. A 1ª leitura pede a faixa toda (pode levar um minuto); as seguintes só os pedidos que responderam. Só serviços de leitura (01, 02, 03, 06, 07, 09, 21, 22).</p>
       </div>
       <div class="secao">
         <h2>Sinais</h2>
@@ -2021,10 +2052,10 @@ class FonteElm {
     for (const r of this.p.reqs) { const s = Motor.suporte[r.cab]; r.indisponivel = r.svc === 1 && r.pidLen === 1 && r.pid !== 0 && s instanceof Set && !s.has(r.pid); }
   }
   // Pedido digitado no Diagnóstico. Só serviços de leitura: nada que apague códigos, grave ou reinicie a central.
-  manual(cab, comando) {
+  manual(cab, comando, ms = 3000) {
     return this.entre(async () => {
       if (cab !== this.cab) { if (await this.cmd("ATSH" + cab, 1000) === null) return null; this.cab = cab; }
-      return await this.cmd(comando, 3000);
+      return await this.cmd(comando, ms);
     });
   }
   // Tarefa avulsa (ex.: ler códigos de falha): roda entre dois pedidos da agenda, sem atropelar o adaptador
@@ -2913,6 +2944,304 @@ $("#tp-enviar").addEventListener("click", async () => {
       t.erro ? null : el("span", { class: "muted small" }, `${t.resps[0].length - t.pula} bytes de dados`)), ...corpo));
   }
 });
+
+// ---------------- varredura: o que muda entre posições (Diagnóstico) ----------------
+// dados: { cab, pre, de, ate, achados: [comandos que responderam na 1ª leitura] | null,
+//          leituras: [{ nome, t, r: { comando: { b: [bytes] | null, inst: [byte oscilou entre as 2 passadas], erro } } }] }
+const letraByte = k => k < 26 ? String.fromCharCode(65 + k) : "#" + (k + 1);
+const VR_SUGESTOES = ["2H", "4H", "4HLc", "4LLc", "4H de novo", "2H de novo"];
+const Varredura = {
+  dados: null, rodando: false, parar: false,
+  chave() { return CHAVE + ".varredura"; },
+  carregar() { try { this.dados = JSON.parse(localStorage.getItem(this.chave()) || "null"); } catch { this.dados = null; } },
+  salvar() { try { if (this.dados) localStorage.setItem(this.chave(), JSON.stringify(this.dados)); else localStorage.removeItem(this.chave()); } catch {} },
+  campos(cab, pre, de, ate) {
+    cab = String(cab).replace(/\s/g, "").toUpperCase(); pre = String(pre).replace(/\s/g, "").toUpperCase();
+    de = String(de).replace(/\s/g, "").toUpperCase(); ate = String(ate).replace(/\s/g, "").toUpperCase();
+    if (!/^[0-9A-F]{3}$/.test(cab)) return { erro: "Central: 3 dígitos hex, como 7E1 (câmbio)." };
+    if (!/^([0-9A-F]{2}){1,5}$/.test(pre) || !SERVICOS_LEITURA.includes(pre.slice(0, 2))) return { erro: "Pedido: hex de um serviço de leitura, como 21 ou 2201." };
+    if (!/^[0-9A-F]{1,2}$/.test(de) || !/^[0-9A-F]{1,2}$/.test(ate) || parseInt(de, 16) > parseInt(ate, 16)) return { erro: "Último byte: de e até em hex (00 a FF), com o de menor ou igual ao até." };
+    return { cab, pre, de: parseInt(de, 16), ate: parseInt(ate, 16) };
+  },
+  comandos(d) { const o = []; for (let i = d.de; i <= d.ate; i++) o.push(d.pre + hex2(i)); return o; },
+  // Um pedido: bytes de dados, "recusado" (a central respondeu 7F) ou null (sem resposta)
+  async pedir(fonte, cab, cmd) {
+    const txt = await Promise.race([fonte.manual(cab, cmd, 1500), dormir(5000).then(() => null)]);
+    const resps = txt === null ? null : lerElm(txt);
+    if (!resps || !resps.length) return null;
+    const esp = bytesDe(cmd); esp[0] = (esp[0] + 0x40) & 0xFF;
+    const p = resps.find(x => esp.every((v, i) => x[i] === v));
+    if (p) return p.slice(esp.length);
+    return resps.some(x => x[0] === 0x7F) ? "recusado" : null;
+  },
+  // Lê a posição atual duas vezes. A 1ª leitura pede a faixa toda; as seguintes, só o que respondeu.
+  // Devolve "ok", "parado" ou "nenhum" (nenhum pedido respondeu na 1ª leitura).
+  async lerPosicao(fonte, nome, aviso = () => {}, vivo = () => true) {
+    const d = this.dados, primeira = !d.achados, lista = primeira ? this.comandos(d) : d.achados, r = {};
+    this.rodando = true; this.parar = false;
+    try {
+      for (let passada = 0; passada < 2; passada++) {
+        const alvo = passada === 0 ? lista : lista.filter(c => r[c].b);
+        for (let i = 0; i < alvo.length; i++) {
+          if (this.parar || !vivo()) return "parado";
+          const c = alvo[i];
+          aviso(`${passada + 1}ª leitura: ${c.match(/../g).join(" ")} (${i + 1} de ${alvo.length})`);
+          const x = await this.pedir(fonte, d.cab, c);
+          if (passada === 0) r[c] = Array.isArray(x) ? { b: x, inst: x.map(() => false) } : { b: null, erro: x === "recusado" ? "recusado" : "sem" };
+          else if (Array.isArray(x)) { const o = r[c]; o.inst = x.length !== o.b.length ? o.b.map(() => true) : o.b.map((v, k) => x[k] !== v); }
+        }
+      }
+    } finally { this.rodando = false; }
+    if (primeira) {
+      const achados = lista.filter(c => r[c].b);
+      if (!achados.length) return "nenhum";
+      d.achados = achados;
+    }
+    d.leituras.push({ nome, t: Date.now(), r });
+    this.salvar();
+    return "ok";
+  },
+  // Para cada pedido e byte: valores em cada posição, se oscilou sozinho e se mudou entre posições
+  analisar() {
+    const d = this.dados, L = d.leituras;
+    return (d.achados || []).map(c => {
+      const n = Math.max(0, ...L.map(l => ((l.r[c] && l.r[c].b) || []).length)), bytes = [];
+      for (let k = 0; k < n; k++) {
+        const valores = L.map(l => l.r[c] && l.r[c].b && l.r[c].b[k] !== undefined ? l.r[c].b[k] : null);
+        const instavel = L.some(l => l.r[c] && l.r[c].inst && l.r[c].inst[k]);
+        const mudou = new Set(valores.filter(v => v !== null)).size > 1;
+        bytes.push({ k, letra: letraByte(k), valores, instavel, mudou, candidato: mudou && !instavel });
+      }
+      return { cmd: c, cmdTxt: c.match(/../g).join(" "), bytes };
+    });
+  },
+  csv() {
+    const d = this.dados, L = d.leituras, nomes = L.map(l => l.nome.replace(/[;"\r\n]/g, " "));
+    const linhas = [["Central", "Pedido", "Byte", ...nomes, "Mudou entre posições", "Oscila sozinho"].join(";"),
+      ["", "", "Hora", ...L.map(l => dataHora(l.t, false)), "", ""].join(";")];
+    for (const a of this.analisar()) {
+      if (!a.bytes.length) linhas.push([d.cab, a.cmdTxt, "", ...L.map(l => (l.r[a.cmd] && l.r[a.cmd].erro) === "recusado" ? "recusou" : "sem resposta"), "", ""].join(";"));
+      for (const b of a.bytes) linhas.push([d.cab, a.cmdTxt, b.letra, ...b.valores.map(v => v === null ? "" : hex2(v)), b.mudou ? "sim" : "não", b.instavel ? "sim" : "não"].join(";"));
+    }
+    return "﻿" + linhas.join("\r\n") + "\r\n";
+  },
+  arquivo() {
+    const d = this.dados, quando = dataHora(Date.now(), false).replace(/[-: ]/g, "").replace(/^(\d{8})/, "$1_");
+    return new File([this.csv()], `varredura_${d.cab}_${d.pre}_${quando}.csv`, { type: "text/csv;charset=utf-8" });
+  },
+};
+// Busca guiada da 4L: percorre BUSCA_ROTEIRO com a Varredura, sempre 4H → 4LLc → 4H.
+// Como cada passo termina em 4H e o seguinte começa em 4H, segue sozinho até precisar trocar o seletor.
+const BUSCA_POS = [
+  { nome: "4H", txt: "Coloque o seletor em 4H e toque em Ler." },
+  { nome: "4LLc", txt: "Câmbio em N: passe o seletor para 4LLc, espere a luz 4LLc do painel parar de piscar e toque em Ler." },
+  { nome: "4H de novo", txt: "Volte o seletor para 4H, espere a luz parar de piscar e toque em Ler." },
+];
+const BUSCA_ROTEIRO = [["7E1", 0x01, 0x3F], ["7E1", 0x40, 0x7F], ["7E1", 0x80, 0xFF], ["7E0", 0x01, 0x3F],
+  ["7E2", 0x01, 0x3F], ["7E3", 0x01, 0x3F], ["7E4", 0x01, 0x3F], ["7E5", 0x01, 0x3F], ["7E6", 0x01, 0x3F], ["7E7", 0x01, 0x3F]]
+  .map(([cab, de, ate]) => ({ cab, pre: "21", de, ate }));
+const BUSCA_STATUS = { "sem central": "a central não respondeu", "nenhum pedido": "nenhum pedido da faixa respondeu", "nada mudou": "nada mudou entre 4H e 4LLc", "pulado": "pulado", "achou": "ACHOU" };
+const faixaTxt = p => `${p.cab} ${p.pre} ${hex2(p.de)} a ${p.pre} ${hex2(p.ate)}`;
+const Busca = {
+  // e: { roteiro, passo, pos (0..2), centrais: { cab: existe }, resultados: [{ cab, pre, de, ate, status, cands, csv }], fim: null | "achou" | "nada" }
+  e: null, rodando: false, parar: false,
+  chave() { return CHAVE + ".busca"; },
+  carregar() { try { this.e = JSON.parse(localStorage.getItem(this.chave()) || "null"); } catch { this.e = null; } },
+  salvar() { try { if (this.e) localStorage.setItem(this.chave(), JSON.stringify(this.e)); else localStorage.removeItem(this.chave()); } catch {} },
+  ativa() { return !!(this.e && !this.e.fim); },
+  atual() { return this.e.roteiro[this.e.passo]; },
+  iniciar() { this.e = { roteiro: clone(BUSCA_ROTEIRO), passo: 0, pos: 0, centrais: {}, resultados: [], fim: null }; this.prepararPasso(); this.salvar(); },
+  encerrar() { this.e = null; this.salvar(); Varredura.dados = null; Varredura.salvar(); },
+  prepararPasso() { Varredura.dados = { ...this.atual(), achados: null, leituras: [] }; Varredura.salvar(); this.e.pos = 0; },
+  // Byte que muda na 4LLc e volta ao mesmo valor na 4H de novo, sem oscilar sozinho
+  candidatos() {
+    const d = Varredura.dados;
+    return Varredura.analisar().flatMap(a => a.bytes.filter(b => !b.instavel && b.valores.length === 3 && b.valores.every(v => v !== null) &&
+      b.valores[0] === b.valores[2] && b.valores[1] !== b.valores[0])
+      .map(b => `${d.cab} ${a.cmdTxt}, byte ${b.letra}: 4H ${hex2(b.valores[0])} · 4LLc ${hex2(b.valores[1])} · 4H ${hex2(b.valores[2])}`));
+  },
+  fecharPasso(status, cands = []) {
+    const e = this.e, p = this.atual(), d = Varredura.dados;
+    e.resultados.push({ ...p, status, cands, csv: d && d.leituras.length ? Varredura.csv().replace(/^﻿/, "") : "" });
+    // Central extra (7E2 a 7E7) que respondeu: as outras faixas dela entram no fim da lista
+    if (status !== "sem central" && status !== "pulado" && p.de === 0x01 && !["7E0", "7E1"].includes(p.cab))
+      e.roteiro.push({ cab: p.cab, pre: p.pre, de: 0x40, ate: 0x7F }, { cab: p.cab, pre: p.pre, de: 0x80, ate: 0xFF });
+    if (cands.length) e.fim = "achou";
+    else this.avancar();
+    this.salvar();
+  },
+  avancar() {
+    const e = this.e;
+    if (e.passo + 1 >= e.roteiro.length) { e.fim = "nada"; return; }
+    e.passo++; e.fim = null; this.prepararPasso();
+  },
+  continuar() { this.avancar(); this.salvar(); },
+  pular() { this.fecharPasso("pulado"); },
+  // Lê a posição pedida agora. Devolve "ok" (precisa trocar o seletor), "pulou"/"proximo" (passou ao item seguinte,
+  // que começa em 4H), "achou" ou "parado".
+  async ler(fonte, aviso = () => {}, vivo = () => true) {
+    const e = this.e, p = this.atual();
+    if (e.pos === 0 && !(p.cab in e.centrais)) {
+      aviso(`Procurando a central ${p.cab}…`);
+      let existe = false;
+      for (const c of [...new Set([p.pre + "01", p.pre + hex2(p.de)])]) if (await Varredura.pedir(fonte, p.cab, c) !== null) { existe = true; break; }
+      e.centrais[p.cab] = existe; this.salvar();
+    }
+    if (!e.centrais[p.cab]) { this.fecharPasso("sem central"); return "pulou"; }
+    if (this.parar) return "parado";
+    const res = await Varredura.lerPosicao(fonte, BUSCA_POS[e.pos].nome, aviso, vivo);
+    if (res === "parado") return "parado";
+    if (res === "nenhum") { this.fecharPasso("nenhum pedido"); return "pulou"; }
+    if (e.pos < 2) { e.pos++; this.salvar(); return "ok"; }
+    const cands = this.candidatos();
+    this.fecharPasso(cands.length ? "achou" : "nada mudou", cands);
+    return cands.length ? "achou" : "proximo";
+  },
+  // Um toque em Ler: lê e segue sozinho enquanto o próximo item começar na posição em que o seletor já está (4H)
+  async rodar(fonte, aviso, vivo) {
+    this.rodando = true; this.parar = false;
+    let r;
+    try {
+      do { r = await this.ler(fonte, aviso, vivo); if (this.aoMudar) this.aoMudar(); }
+      while ((r === "pulou" || r === "proximo") && this.ativa() && !this.parar);
+    } finally { this.rodando = false; }
+    return this.parar && r !== "achou" ? "parado" : r;
+  },
+  csv() {
+    const e = this.e, linhas = ["Busca guiada da 4L"];
+    for (const r of e.resultados) {
+      linhas.push("", `# ${faixaTxt(r)}: ${BUSCA_STATUS[r.status] || r.status}`);
+      for (const c of r.cands) linhas.push("# candidato: " + c);
+      if (r.csv) linhas.push(r.csv.trim());
+    }
+    return "﻿" + linhas.join("\r\n") + "\r\n";
+  },
+  arquivo() { return new File([this.csv()], `busca_4l_${dataHora(Date.now(), false).replace(/[-: ]/g, "").replace(/^(\d{8})/, "$1_")}.csv`, { type: "text/csv;charset=utf-8" }); },
+};
+function compartilharArquivo(f, oque) {
+  if (navigator.canShare && navigator.canShare({ files: [f] })) return navigator.share({ files: [f], title: f.name }).catch(() => {});
+  baixarArquivo(f); toast(`Este navegador não compartilha arquivos: ${oque} foi baixado`);
+}
+function montarBusca() {
+  const B = Busca, e = B.e, box = $("#vb-painel"); box.innerHTML = "";
+  const estado = el("span", { class: "muted small", id: "vb-estado" }, B.ultimoAviso || "");
+  if (!e) {
+    box.append(el("div", { class: "linha" }, el("button", { class: "primary", id: "vb-iniciar", onclick: () => {
+      const iniciar = () => { B.iniciar(); B.ultimoAviso = ""; montarVarredura(); };
+      if (Varredura.dados && Varredura.dados.leituras.length) confirmar($("#vb-conf"), "Começar apaga as posições guardadas na Varredura abaixo. Começar?", "Começar", iniciar);
+      else iniciar();
+    } }, "Começar a busca")));
+    return;
+  }
+  const res = el("div", { class: "vb-res" }, ...e.resultados.map(r => el("div", {},
+    el("span", { style: "font-family:var(--f-code)" }, faixaTxt(r)), ": ", r.status === "achou" ? el("span", { class: "vb-achou" }, "ACHOU") : BUSCA_STATUS[r.status] || r.status)));
+  const botoesFim = [
+    el("button", { onclick: () => compartilharArquivo(B.arquivo(), "o resultado") }, "Compartilhar resultado"),
+    el("button", { onclick: () => baixarArquivo(B.arquivo()) }, "Baixar CSV"),
+    el("button", { class: "danger ghost", onclick: () => confirmar($("#vb-conf"), "Encerrar a busca e apagar o que ela guardou?", "Encerrar", () => { B.encerrar(); B.ultimoAviso = ""; montarVarredura(); }) }, "Encerrar"),
+  ];
+  if (e.fim === "achou") {
+    const ult = e.resultados[e.resultados.length - 1];
+    box.append(el("p", { class: "vb-achou" }, "Achado um byte que muda na 4LLc e volta na 4H:"),
+      el("div", { class: "vr-cand" }, ...ult.cands.map(c => el("span", {}, c))),
+      el("p", { class: "nota" }, "Toque em Compartilhar resultado e mande o arquivo. Para confirmar, repita a busca ou continue procurando."),
+      el("div", { class: "linha" }, ...botoesFim, el("button", { onclick: () => { B.continuar(); montarVarredura(); } }, "Continuar procurando")), res);
+    return;
+  }
+  if (e.fim === "nada") {
+    box.append(el("p", { class: "small" }, "A lista acabou e nenhum byte mudou na 4LLc."),
+      el("p", { class: "nota" }, "Toque em Compartilhar resultado e mande o arquivo: com ele dá para decidir o próximo passo."),
+      el("div", { class: "linha" }, ...botoesFim), res);
+    return;
+  }
+  const p = B.atual();
+  box.append(el("p", { class: "small" }, el("strong", {}, `Item ${e.passo + 1} de ${e.roteiro.length}: `), faixaTxt(p), ` · posição ${e.pos + 1} de 3 (${BUSCA_POS[e.pos].nome})`),
+    el("div", { class: "vb-instrucao" }, BUSCA_POS[e.pos].txt),
+    el("div", { class: "linha" },
+      el("button", { class: "primary", id: "vb-ler", disabled: B.rodando, onclick: lerBusca }, "Ler"),
+      el("button", { class: "ghost", hidden: !B.rodando, onclick: () => { B.parar = true; Varredura.parar = true; } }, "Parar"),
+      el("button", { disabled: B.rodando, onclick: () => { B.pular(); B.ultimoAviso = "Item pulado."; montarVarredura(); } }, "Pular este item"),
+      estado),
+    el("div", { class: "linha" }, ...botoesFim.map(b => { b.disabled = B.rodando; return b; })), res);
+}
+async function lerBusca() {
+  const B = Busca, f = Conexao.fonte, aviso = t => { B.ultimoAviso = t; const s = $("#vb-estado"); if (s) s.textContent = t; };
+  if (B.rodando) return;
+  if (!Motor.ativo() || Conexao.tipo !== "elm327" || !f || !f.manual) { aviso("Conecte ao carro pelo adaptador ELM327 primeiro."); return; }
+  B.aoMudar = montarVarredura;
+  const prom = B.rodar(f, aviso, () => Motor.ativo());
+  montarVarredura();
+  const r = await prom;
+  B.ultimoAviso = { ok: "Lido.", parado: "Parado: toque em Ler para ler esta posição de novo.", achou: "", pulou: "", proximo: "" }[r] ?? "";
+  if (r === "ok" && navigator.vibrate) navigator.vibrate(200);
+  montarVarredura();
+}
+function montarVarredura() {
+  montarBusca();
+  const V = Varredura, d = V.dados, travado = !!(d && (d.leituras.length || d.achados)) || Busca.ativa();
+  for (const [id, k] of [["#vr-cab", "cab"], ["#vr-pre", "pre"], ["#vr-de", "de"], ["#vr-ate", "ate"]]) {
+    const i = $(id); i.disabled = travado || V.rodando;
+    if (travado) i.value = typeof d[k] === "number" ? hex2(d[k]) : d[k];
+  }
+  const n = d ? d.leituras.length : 0;
+  const guiada = Busca.ativa();
+  $("#vr-ler").disabled = V.rodando || guiada; $("#vr-parar").hidden = !V.rodando || guiada;
+  $("#vr-baixar").disabled = $("#vr-compartilhar").disabled = !n;
+  $("#vr-limpar").disabled = !d || V.rodando || guiada;
+  $("#vr-nome").placeholder = VR_SUGESTOES[n] || `Posição ${n + 1}`;
+  const resumo = $("#vr-resumo"), tab = $("#vr-tabela"); resumo.innerHTML = ""; tab.innerHTML = "";
+  if (!d || !d.achados) { resumo.append(el("p", { class: "muted small" }, "Nenhuma posição guardada.")); return; }
+  const an = V.analisar(), cands = an.flatMap(a => a.bytes.filter(b => b.candidato).map(b => ({ a, b })));
+  resumo.append(el("p", { class: "small" }, `Central ${d.cab}: ${d.achados.length} de ${d.ate - d.de + 1} pedidos responderam. ${n} ${n === 1 ? "posição guardada" : "posições guardadas"}.`));
+  if (n >= 2) resumo.append(cands.length
+    ? el("div", { class: "vr-cand" }, el("strong", {}, "Bytes que mudaram entre as posições:"),
+        ...cands.map(({ a, b }) => el("span", { class: "small" }, el("strong", {}, `${a.cmdTxt}, byte ${b.letra}`), ": ",
+          d.leituras.map((l, i) => `${l.nome} ${b.valores[i] === null ? "—" : hex2(b.valores[i])}`).join(" · "))))
+    : el("p", { class: "muted small" }, "Nenhum byte mudou entre as posições (sem contar os que oscilam sozinhos)."));
+  // Uma linha por byte, uma coluna por posição. Destaca o valor diferente da 1ª posição.
+  const so = $("#vr-so-mudou").checked && n >= 2;
+  const linhas = an.flatMap(a => (a.bytes.length ? a.bytes : [null]).filter(b => !so || (b && b.candidato)).map(b => ({ a, b })));
+  if (!linhas.length) return;
+  tab.append(el("tr", {}, el("th", {}, "Pedido"), el("th", {}, "Byte"), ...d.leituras.map((l, i) => el("th", { class: "vr-cel" }, l.nome,
+    el("button", { class: "ghost vr-x", title: "Apagar esta posição", "aria-label": `Apagar a posição ${l.nome}`,
+      onclick: () => { d.leituras.splice(i, 1); V.salvar(); montarVarredura(); } }, "×")))));
+  for (const { a, b } of linhas) tab.append(el("tr", {},
+    el("td", { class: "vr-cel", style: "font-family:var(--f-code)" }, a.cmdTxt), el("td", {}, b ? b.letra : ""),
+    ...d.leituras.map((l, i) => {
+      const o = l.r[a.cmd];
+      if (!b || !o || !o.b) return el("td", { class: "muted small" }, o && o.erro === "recusado" ? "recusou" : "—");
+      const v = b.valores[i], difere = b.candidato && v !== b.valores[0];
+      return el("td", {}, v === null ? "—" : el("span", { class: "byte" + (difere ? " mudou" : b.instavel ? " instavel" : ""), title: b.instavel ? "oscila sozinho" : "" }, hex2(v)));
+    })));
+}
+$("#vr-ler").addEventListener("click", async () => {
+  const V = Varredura, est = $("#vr-estado"), f = Conexao.fonte;
+  if (V.rodando) return;
+  if (!Motor.ativo() || Conexao.tipo !== "elm327" || !f || !f.manual) { est.textContent = "Conecte ao carro pelo adaptador ELM327 primeiro."; return; }
+  if (!V.dados) {
+    const c = V.campos($("#vr-cab").value, $("#vr-pre").value, $("#vr-de").value, $("#vr-ate").value);
+    if (c.erro) { est.textContent = c.erro; return; }
+    V.dados = { ...c, achados: null, leituras: [] };
+  }
+  const n = V.dados.leituras.length, nome = $("#vr-nome").value.trim() || VR_SUGESTOES[n] || `Posição ${n + 1}`;
+  const prom = V.lerPosicao(f, nome, t => est.textContent = t, () => Motor.ativo());
+  montarVarredura();
+  const res = await prom;
+  if (!V.dados.leituras.length && !V.dados.achados) V.dados = null;
+  est.textContent = res === "ok" ? `${nome} guardada.` : res === "nenhum" ? "Nenhum pedido dessa faixa respondeu. Tente outra central ou outra faixa." : "Parado: a posição não foi guardada.";
+  if (res === "ok") $("#vr-nome").value = "";
+  montarVarredura();
+});
+$("#vr-parar").addEventListener("click", () => { Varredura.parar = true; });
+$("#vr-so-mudou").addEventListener("change", montarVarredura);
+$("#vr-baixar").addEventListener("click", () => baixarArquivo(Varredura.arquivo()));
+$("#vr-compartilhar").addEventListener("click", async () => {
+  const f = Varredura.arquivo();
+  if (navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f], title: f.name }); } catch {} }
+  else { baixarArquivo(f); toast("Este navegador não compartilha arquivos: a tabela foi baixada"); }
+});
+$("#vr-limpar").addEventListener("click", () => confirmar($("#vr-conf"), "Apagar todas as posições guardadas?", "Apagar", () => { Varredura.dados = null; Varredura.salvar(); $("#vr-estado").textContent = ""; montarVarredura(); }));
+Varredura.carregar(); Busca.carregar(); montarVarredura();
 
 // ---------------- simulação ----------------
 function ligarSim() {
