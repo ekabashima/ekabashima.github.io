@@ -1,6 +1,6 @@
 // Service worker do Car Monitor: guarda o app no celular para abrir sem internet.
-// A cada versão publicada, mude VERSAO para o celular trocar o cache antigo.
-const VERSAO = "2026-11-30.1";
+// A cada versão publicada, mude VERSAO para o celular trocar o cache antigo, e VERSAO_APP em index.html para o mesmo valor.
+const VERSAO = "2026-11-30.2";
 const CACHE_APP = "painel-rally-app-" + VERSAO;
 const CACHE_FONTES = "painel-rally-fontes";
 const ARQUIVOS = [
